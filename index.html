@@ -841,10 +841,20 @@ function setSyncStatus(msg, color){
   el.style.display=msg?'block':'none';
 }
 
-async function apiGet(endpoint){
-  const r=await fetch(API_URL+endpoint,{cache:'no-store'});
-  if(!r.ok)throw new Error('API '+endpoint+' retornou '+r.status);
-  return r.json();
+async function apiGet(endpoint,timeoutMs){
+  // timeoutMs opcional: sem ele a chamada espera indefinidamente (comportamento antigo).
+  // Usado só nas buscas secundárias (vendedores do mês anterior) para uma consulta
+  // lenta não travar o carregamento do resto do BI.
+  let ctrl=null,timer=null;
+  if(timeoutMs){ctrl=new AbortController();timer=setTimeout(()=>ctrl.abort(),timeoutMs);}
+  try{
+    const r=await fetch(API_URL+endpoint,{cache:'no-store',signal:ctrl?ctrl.signal:undefined});
+    if(!r.ok)throw new Error('API '+endpoint+' retornou '+r.status);
+    return await r.json();
+  }catch(e){
+    if(e&&e.name==='AbortError')throw new Error('API '+endpoint+' excedeu '+(timeoutMs/1000)+'s');
+    throw e;
+  }finally{if(timer)clearTimeout(timer);}
 }
 
 function normalizarSetor(setor, nomeProduto){
@@ -1145,15 +1155,23 @@ async function carregarDoPWI(){
     try{
       const _ultimoDiaAnt=new Date(_anoAntV,_mesAntVNum,0).getDate();
       let _diaIniV=1;
+      let _falhasSeguidasV=0;
       while(_diaIniV<=_ultimoDiaAnt){
         const _diaFimV=Math.min(_diaIniV+6,_ultimoDiaAnt);
         const _iniBlocoV=_anoAntV+'-'+_mesAntVStr+'-'+String(_diaIniV).padStart(2,'0');
         const _fimBlocoV=_anoAntV+'-'+_mesAntVStr+'-'+String(_diaFimV).padStart(2,'0');
         setSyncStatus('Carregando vendedores '+_iniBlocoV+' a '+_fimBlocoV+'...','var(--accent)');
         try{
-          const _dBlocoV=await apiGet('/tudo?inicio='+_iniBlocoV+'&fim='+_fimBlocoV);
+          // 30s por bloco: se a API não responde, desiste do bloco em vez de travar o BI
+          const _dBlocoV=await apiGet('/tudo?inicio='+_iniBlocoV+'&fim='+_fimBlocoV,30000);
           processarDados(_dBlocoV);
-        }catch(e){console.warn('Erro bloco '+_iniBlocoV+' a '+_fimBlocoV+' (vendedor):',e.message);}
+          _falhasSeguidasV=0;
+        }catch(e){
+          console.warn('Erro bloco '+_iniBlocoV+' a '+_fimBlocoV+' (vendedor):',e.message);
+          _falhasSeguidasV++;
+          // 2 falhas seguidas = API com problema; para de insistir e segue o carregamento
+          if(_falhasSeguidasV>=2)break;
+        }
         _diaIniV=_diaFimV+1;
       }
     }catch(e){console.warn('Erro mês anterior vendedor:',e.message);}
